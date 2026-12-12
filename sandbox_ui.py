@@ -1,13 +1,11 @@
+import base64
 import os
 from pathlib import Path
-from typing import Any
 
 import httpx
 import streamlit as st
 
 BACKEND = os.getenv("BACKEND_URL", "http://127.0.0.1:8000")
-SANDBOX = Path.home() / "sandbox"
-SANDBOX.mkdir(exist_ok=True)
 
 st.set_page_config(page_title="Sandbox", page_icon="🖤", layout="wide")
 
@@ -24,26 +22,43 @@ init_state()
 def api(path: str) -> str:
     return st.session_state.backend.rstrip("/") + path
 
-def health() -> tuple[bool, str]:
+def api_detail(response: httpx.Response) -> str:
     try:
-        r = httpx.get(api("/health"), timeout=5)
-        r.raise_for_status()
-        return True, "connected"
-    except Exception as e:
-        return False, str(e)
+        detail = response.json().get("detail")
+    except Exception:
+        detail = None
+    if detail:
+        return str(detail)
+    return f"HTTP {response.status_code}"
+
+def checked(response: httpx.Response) -> httpx.Response:
+    if response.is_error:
+        raise RuntimeError(api_detail(response))
+    return response
+
+def health() -> tuple[bool, bool, str]:
+    try:
+        response = httpx.get(api("/health"), timeout=5)
+        checked(response)
+        body = response.json()
+        model_ok = bool(body.get("model_ok"))
+        status = "connected" if model_ok else "API up, model server down"
+        return True, model_ok, status
+    except Exception as exc:
+        return False, False, str(exc)
 
 def list_convs() -> list[dict]:
     try:
-        r = httpx.get(api("/v1/conversations"), timeout=10)
-        r.raise_for_status()
-        return r.json()
+        response = httpx.get(api("/v1/conversations"), timeout=10)
+        checked(response)
+        return response.json()
     except Exception:
         return []
 
 def load_conv(cid: str):
-    r = httpx.get(api(f"/v1/conversations/{cid}"), timeout=10)
-    r.raise_for_status()
-    data = r.json()
+    response = httpx.get(api(f"/v1/conversations/{cid}"), timeout=10)
+    checked(response)
+    data = response.json()
     st.session_state.conversation_id = cid
     st.session_state.messages = [
         m for m in data.get("messages", [])
@@ -61,12 +76,12 @@ def new_chat():
     st.session_state.conversation_id = None
 
 def send(message: str) -> str:
-    payload: dict[str, Any] = {"message": message}
+    payload: dict = {"message": message}
     if st.session_state.conversation_id:
         payload["conversation_id"] = st.session_state.conversation_id
-    r = httpx.post(api("/v1/chat"), json=payload, timeout=300)
-    r.raise_for_status()
-    data = r.json()
+    response = httpx.post(api("/v1/chat"), json=payload, timeout=600)
+    checked(response)
+    data = response.json()
     st.session_state.conversation_id = data["conversation_id"]
     st.session_state.messages = [
         m for m in data.get("messages", [])
@@ -74,17 +89,17 @@ def send(message: str) -> str:
     ]
     return data["response"]
 
-def guess_lang(path: Path) -> str:
+def guess_lang(name: str) -> str:
     return {
         ".py": "python", ".js": "javascript", ".ts": "typescript",
         ".json": "json", ".md": "markdown", ".yaml": "yaml", ".yml": "yaml",
         ".sh": "bash", ".csv": "csv", ".html": "html", ".css": "css", ".sql": "sql",
-    }.get(path.suffix.lower(), "text")
+    }.get(Path(name).suffix.lower(), "text")
 
 st.title("🖤 Sandbox")
-st.caption("Local gpt-oss · tools locked to ~/sandbox")
+st.caption("MLX on this Mac · tools on the Ubuntu VM, locked to ~/sandbox")
 
-ok, status = health()
+api_ok, model_ok, status = health()
 
 with st.sidebar:
     st.header("Chats")
@@ -92,10 +107,10 @@ with st.sidebar:
         new_chat()
         st.rerun()
 
-    if ok:
-        for c in list_convs():
-            cid = c["conversation_id"]
-            title = c.get("title") or "Untitled"
+    if api_ok:
+        for conv in list_convs():
+            cid = conv["conversation_id"]
+            title = conv.get("title") or "Untitled"
             col1, col2 = st.columns([0.8, 0.2])
             with col1:
                 if st.button(title, key=f"open_{cid}", use_container_width=True):
@@ -110,51 +125,81 @@ with st.sidebar:
 
     st.divider()
     st.text_input("Backend", key="backend")
-    if ok:
+    if model_ok:
         st.success(status)
+    elif api_ok:
+        st.warning(status)
     else:
         st.error("unreachable")
 
 chat_col, file_col = st.columns([0.65, 0.35])
 
 with chat_col:
-    for m in st.session_state.messages:
-        with st.chat_message(m["role"]):
-            st.markdown(m["content"])
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            st.markdown(message["content"])
 
 with file_col:
     st.subheader("Sandbox files")
+    st.caption("Ubuntu VM · ~/sandbox")
     uploaded = st.file_uploader("Drop a script or data file")
-    if uploaded:
-        dest = SANDBOX / uploaded.name
-        dest.write_bytes(uploaded.getvalue())
-        st.success(f"Saved {uploaded.name}")
-        st.rerun()
+    if uploaded and not api_ok:
+        st.error("Backend offline")
+    elif uploaded:
+        name = Path(uploaded.name).name
+        if not name or name in {".", ".."} or name != uploaded.name:
+            st.error("Use a plain file name")
+        else:
+            payload = {
+                "path": name,
+                "content_b64": base64.b64encode(uploaded.getvalue()).decode("ascii"),
+            }
+            try:
+                response = httpx.put(api("/v1/sandbox/file"), json=payload, timeout=60)
+                checked(response)
+                st.success(f"Saved {name}")
+                st.rerun()
+            except Exception as exc:
+                st.error(str(exc))
 
-    files = [p for p in sorted(SANDBOX.iterdir()) if p.is_file()]
+    entries: list[dict] = []
+    if api_ok:
+        try:
+            response = httpx.get(api("/v1/sandbox/files"), timeout=30)
+            checked(response)
+            entries = response.json().get("entries", [])
+        except Exception as exc:
+            st.caption(f"Cannot list VM sandbox: {exc}")
+
+    dirs = [entry for entry in entries if entry.get("is_dir")]
+    files = [entry for entry in entries if not entry.get("is_dir")]
+    if dirs:
+        st.caption("Directories: " + ", ".join(entry["name"] + "/" for entry in dirs))
     if not files:
         st.caption("No files yet")
-    for p in files:
-        with st.expander(p.name):
+    for entry in files:
+        name = entry["name"]
+        with st.expander(name):
             try:
-                content = p.read_text(errors="replace")[:8000]
-                st.code(content, language=guess_lang(p))
-            except Exception:
-                st.caption("(binary)")
-            st.download_button(
-                "Download",
-                data=p.read_bytes(),
-                file_name=p.name,
-                key=f"dl_{p.name}",
-            )
+                response = httpx.get(api("/v1/sandbox/file"), params={"path": name}, timeout=30)
+                checked(response)
+                data = response.json()
+                st.code((data.get("text") or "")[:8000], language=guess_lang(name))
+                st.download_button(
+                    "Download",
+                    data=base64.b64decode(data.get("content_b64") or ""),
+                    file_name=name,
+                    key=f"dl_{name}",
+                )
+            except Exception as exc:
+                st.caption(str(exc))
 
-# Chat input lives outside the columns so it stays at the bottom
-if prompt := st.chat_input("Message the sandbox…", disabled=not ok):
+if prompt := st.chat_input("Message the sandbox…", disabled=not model_ok):
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.spinner("thinking…"):
         try:
             reply = send(prompt)
-        except Exception as e:
-            reply = f"Error: {e}"
+        except Exception as exc:
+            reply = f"Error: {exc}"
     st.session_state.messages.append({"role": "assistant", "content": reply})
     st.rerun()

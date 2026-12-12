@@ -1,12 +1,10 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import uuid
-import json
-import subprocess
 from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException
@@ -19,30 +17,20 @@ from database import (
     load_all_conversations,
     delete_conversation as db_delete_conversation,
 )
+from vm_sandbox import VMError, vm_request
 
-LLAMA_URL = os.getenv("LLAMA_URL", "http://127.0.0.1:8080")
+MODEL_URL = os.getenv("MODEL_URL", os.getenv("LLAMA_URL", "http://127.0.0.1:8080"))
 DEFAULT_SYSTEM = os.getenv(
     "SYSTEM_PROMPT",
-    "You are a helpful local assistant. You have tools to list, read, and write files, and run commands, but only inside the sandbox directory. "
-    "You may use SSH only to the Moodle server at 192.168.64.4 with the key ~/.ssh/id_ed25519_moodle (user chaosgremlin). "
-    "No other network access. If you need a Python package, ask the user to install it. "
-    "You may use git (clone, add, commit, push, pull) for any repository under https://github.com/gremlin-dev-team/."
-    "Always use the SSH key ~/.ssh/id_ed25519_dev_team for GitHub."
-    "Always work inside ~/sandbox/<repo-name>/. "
-    "SSH key authentication is already configured. "
-    "Do not push to repositories outside this organization. "
-    "Only push to branches you created or to draft pull requests. "
-    "Never force-push. "
-    "When working on a gremlin-dev-team repository: "
-    "- Prefer creating a branch and opening a Pull Request instead of pushing directly to main. "
-    "- After pushing, look for FEEDBACK.md. Read and address any points. "
-    "- Record your replies in LOCAL_RESPONSE.md (or append to FEEDBACK.md) prefixed with '## Local Agent'."
+    "You are a helpful local assistant. Chat runs on the Mac and the model is local. "
+    "list_files, read_file, write_file, and run_command execute on the Ubuntu VM over SSH, "
+    "with ~/sandbox as the only directory. Use paths relative to ~/sandbox. "
+    "Do not use absolute paths, '..', sudo, or SSH. "
+    "If you need a package installed, ask the user to install it on the VM."
 )
 MAX_CONVERSATIONS = int(os.getenv("MAX_CONVERSATIONS", "20"))
-SANDBOX_DIR = Path(os.getenv("SANDBOX_DIR", str(Path.home() / "sandbox"))).resolve()
-SANDBOX_DIR.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Sandbox API", version="0.3.0")
+app = FastAPI(title="Sandbox API", version="0.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -60,23 +48,16 @@ def create_title(message: str, max_length: int = 60) -> str:
     normalized = " ".join(message.split())
     return normalized if len(normalized) <= max_length else normalized[: max_length - 3].rstrip() + "..."
 
-def safe_path(user_path: str) -> Path:
-    """Resolve path and ensure it stays inside SANDBOX_DIR."""
-    p = (SANDBOX_DIR / user_path).resolve()
-    if not str(p).startswith(str(SANDBOX_DIR)):
-        raise ValueError("Path escapes sandbox")
-    return p
-
 TOOLS = [
     {
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files and directories inside the sandbox.",
+            "description": "List files and directories inside ~/sandbox on the Ubuntu VM.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path inside sandbox (default '.')"}
+                    "path": {"type": "string", "description": "Relative path inside ~/sandbox (default '.')"}
                 },
             },
         },
@@ -85,11 +66,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file from the sandbox.",
+            "description": "Read a text file from ~/sandbox on the Ubuntu VM.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative path inside sandbox"}
+                    "path": {"type": "string", "description": "Relative path inside ~/sandbox"}
                 },
                 "required": ["path"],
             },
@@ -99,7 +80,7 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write or overwrite a text file inside the sandbox.",
+            "description": "Write or overwrite a text file inside ~/sandbox on the Ubuntu VM.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -114,11 +95,11 @@ TOOLS = [
         "type": "function",
         "function": {
             "name": "run_command",
-            "description": "Run a shell command inside the sandbox directory. No network.",
+            "description": "Run a shell command on the Ubuntu VM. The working directory is ~/sandbox. Relative paths only.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string", "description": "Command to run"}
+                    "command": {"type": "string", "description": "Command to run inside ~/sandbox"}
                 },
                 "required": ["command"],
             },
@@ -126,46 +107,43 @@ TOOLS = [
     },
 ]
 
+def tool_result(data: dict) -> str:
+    if not data.get("ok"):
+        return f"Tool error: {data.get('error', 'unknown error')}"
+    return str(data.get("output", ""))
+
 def execute_tool(name: str, args: dict) -> str:
     try:
         if name == "list_files":
-            path = safe_path(args.get("path", "."))
-            if not path.exists():
-                return "Path does not exist"
-            items = [p.name + ("/" if p.is_dir() else "") for p in sorted(path.iterdir())]
-            return "\n".join(items) or "(empty)"
+            data = vm_request("list", path=args.get("path") or ".")
+        elif name == "read_file":
+            if "path" not in args:
+                return "Tool error: missing path"
+            data = vm_request("read", path=args["path"])
+        elif name == "write_file":
+            if "path" not in args:
+                return "Tool error: missing path"
+            data = vm_request("write", path=args["path"], content=args.get("content", ""))
+        elif name == "run_command":
+            if "command" not in args:
+                return "Tool error: missing command"
+            data = vm_request("run", command=args["command"])
+        else:
+            return f"Unknown tool: {name}"
+        return tool_result(data)
+    except VMError as exc:
+        return f"Tool error: {exc}"
+    except Exception as exc:
+        return f"Tool error: {exc}"
 
-        if name == "read_file":
-            path = safe_path(args["path"])
-            if not path.is_file():
-                return "Not a file or does not exist"
-            return path.read_text(errors="replace")[:100_000]
-
-        if name == "write_file":
-            path = safe_path(args["path"])
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(args["content"])
-            return f"Wrote {path.relative_to(SANDBOX_DIR)}"
-
-        if name == "run_command":
-            cmd = args["command"]
-            # allow ssh only to the Moodle server
-            if cmd.strip().startswith("ssh ") and "192.168.64.4" not in cmd:
-                return "SSH is only allowed to 192.168.64.4"
-            result = subprocess.run(
-                args["command"],
-                shell=True,
-                cwd=SANDBOX_DIR,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-            out = result.stdout + result.stderr
-            return out[:50_000] or "(no output)"
-
-        return f"Unknown tool: {name}"
-    except Exception as e:
-        return f"Tool error: {e}"
+def sandbox_call(op: str, **kwargs) -> dict:
+    try:
+        data = vm_request(op, **kwargs)
+    except VMError as exc:
+        raise HTTPException(502, str(exc)) from exc
+    if not data.get("ok"):
+        raise HTTPException(400, data.get("error", "sandbox request failed"))
+    return data
 
 @app.on_event("startup")
 async def startup():
@@ -185,15 +163,61 @@ class ChatResponse(BaseModel):
     conversation_id: str
     messages: list[dict]
 
+class SandboxWrite(BaseModel):
+    path: str = Field(min_length=1)
+    content: str | None = None
+    content_b64: str | None = None
+
 @app.get("/health")
 async def health():
+    model: dict = {"status": "down"}
+    model_ok = False
     try:
         async with httpx.AsyncClient(timeout=5.0) as client:
-            r = await client.get(f"{LLAMA_URL}/health")
-            r.raise_for_status()
-            return {"status": "ok", "llama": r.json(), "conversations": len(_conversations)}
-    except Exception as e:
-        raise HTTPException(500, f"llama-server unreachable: {e}")
+            response = await client.get(f"{MODEL_URL}/health")
+            response.raise_for_status()
+            body = response.json()
+            model = body if isinstance(body, dict) else {"status": "ok"}
+            model_ok = True
+    except Exception as exc:
+        model = {"status": "down", "error": str(exc)}
+    return {
+        "status": "ok" if model_ok else "degraded",
+        "model_ok": model_ok,
+        "model": model,
+        "conversations": len(_conversations),
+    }
+
+@app.get("/v1/sandbox/files")
+def sandbox_files(path: str = "."):
+    data = sandbox_call("list", path=path)
+    if data.get("missing"):
+        raise HTTPException(404, data.get("output", "Path does not exist"))
+    return {"path": path, "entries": data.get("entries", [])}
+
+@app.get("/v1/sandbox/file")
+def sandbox_file(path: str):
+    data = sandbox_call("read", path=path)
+    if data.get("missing"):
+        raise HTTPException(404, data.get("output", "Not a file or does not exist"))
+    return {
+        "path": path,
+        "text": data.get("text", ""),
+        "content_b64": data.get("content_b64", ""),
+        "truncated": bool(data.get("truncated")),
+    }
+
+@app.put("/v1/sandbox/file")
+def sandbox_write(body: SandboxWrite):
+    if body.content is None and body.content_b64 is None:
+        raise HTTPException(400, "content or content_b64 is required")
+    kwargs = {"path": body.path}
+    if body.content_b64 is not None:
+        kwargs["content_b64"] = body.content_b64
+    else:
+        kwargs["content"] = body.content
+    data = sandbox_call("write", **kwargs)
+    return {"path": body.path, "output": data.get("output", "")}
 
 @app.post("/v1/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest):
@@ -221,15 +245,17 @@ async def chat(req: ChatRequest):
             "top_p": req.top_p,
             "tools": TOOLS,
             "tool_choice": "auto",
+            # MLX forwards this into the tokenizer chat template.
+            "chat_template_kwargs": {"enable_thinking": False},
         }
 
         try:
-            async with httpx.AsyncClient(timeout=300.0) as client:
-                r = await client.post(f"{LLAMA_URL}/v1/chat/completions", json=payload)
-                r.raise_for_status()
-                data = r.json()
-        except Exception as e:
-            raise HTTPException(500, f"Generation failed: {e}")
+            async with httpx.AsyncClient(timeout=2000.0) as client:
+                response = await client.post(f"{MODEL_URL}/v1/chat/completions", json=payload)
+                response.raise_for_status()
+                data = response.json()
+        except Exception as exc:
+            raise HTTPException(500, f"Generation failed: {exc}") from exc
 
         msg = data["choices"][0]["message"]
         history.append(msg)
@@ -245,7 +271,7 @@ async def chat(req: ChatRequest):
                 args = json.loads(fn["arguments"])
             except Exception:
                 args = {}
-            result = execute_tool(name, args)
+            result = await asyncio.to_thread(execute_tool, name, args)
             history.append({
                 "role": "tool",
                 "tool_call_id": tc["id"],
@@ -302,4 +328,4 @@ def reset_conversation(conversation_id: str):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)
